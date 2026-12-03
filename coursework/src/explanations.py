@@ -1,14 +1,13 @@
 from dataclasses import dataclass
-from math import isclose, isfinite
+from math import isfinite
 
-from .experiments import COMPARISONS, comparison_cases
+from .experiments import AX_RHS, STARTS
 
 
 STATUS = {
     "converged": "Порог достигнут",
     "max_iter": "Достигнут лимит",
     "breakdown": "Численный срыв",
-    "criterion_mismatch": "Расхождение критериев",
 }
 
 
@@ -20,12 +19,43 @@ class Explanation:
     takeaway: str
 
 
+def algorithm(row):
+    """Пошаговое описание итераций CG с числами текущего прогона."""
+    starts = {
+        "zero": "нулевому вектору $x_0 = 0$",
+        "ones": "вектору из единиц $x_0 = (1,\\ldots,1)^{\\mathsf T}$",
+        "random": f"случайному вектору (seed = {row.seed})",
+    }
+    return f"""
+**Шаг 0 · Начало.** Начальное приближение равно {starts[row.start]}. Вычисляется истинная невязка, и она же становится первым направлением поиска:
+
+$$r_0 = b - Ax_0, \\qquad p_0 = r_0$$
+
+**Каждая итерация $k = 0, 1, 2, \\ldots$ состоит из пяти действий.**
+
+1. Единственное умножение на матрицу — действие $A$ на направление:
+$$y_k = Ap_k$$
+2. Длина шага вдоль направления:
+$$\\alpha_k = \\frac{{r_k^{{\\mathsf T}}r_k}}{{p_k^{{\\mathsf T}}Ap_k}}$$
+3. Сдвиг решения:
+$$x_{{k+1}} = x_k + \\alpha_k p_k$$
+4. Дешёвое обновление невязки без нового умножения на $A$:
+$$r_{{k+1}} = r_k - \\alpha_k y_k$$
+5. Проверка остановки. Рекуррентная невязка сверяется с порогом, а достигнутый порог подтверждается истинной невязкой $\\rho_{{k+1}} = \\lVert b - Ax_{{k+1}}\\rVert_2 / \\lVert b\\rVert_2 \\le \\varepsilon = {row.epsilon:.3g}$. Если рекуррентная невязка указала на сходимость, а истинная — нет, невязка перезапускается от $b - Ax$ и шаг повторяется с новым направлением.
+
+**Новое направление.** Следующий шаг не должен портить сделанное, поэтому он $A$-сопряжён с предыдущим:
+
+$$\\beta_k = \\frac{{r_{{k+1}}^{{\\mathsf T}}r_{{k+1}}}}{{r_k^{{\\mathsf T}}r_k}}, \\qquad p_{{k+1}} = r_{{k+1}} + \\beta_k p_k$$
+
+Цикл повторяется, пока истинная невязка не опустится ниже $\\varepsilon$ или не будет исчерпан лимит {row.max_iter} итераций.
+"""
+
+
 def _structure(row):
     shapes = {
         "controlled": "Поворот смешивает пары собственных направлений внутри блоков 2×2. "
                       "Если оба значения в паре равны, связь внутри блока обнуляется.",
         "poisson": "Один узел связан с четырьмя соседями. На краю внутренних узлов соседей меньше.",
-        "tridiagonal": "Каждая неизвестная связана с ближайшими соседями слева и справа.",
     }
     return Explanation(
         "Позиции ненулевых коэффициентов во всей матрице и в её верхнем левом фрагменте.",
@@ -68,48 +98,6 @@ def _error(row, history):
     )
 
 
-def _comparison(rows):
-    cg, pcg = (rows.loc[rows.method == method].iloc[0] for method in ("CG", "PCG"))
-    if cg.family in ("poisson", "tridiagonal"):
-        diagonal = (4 if cg.family == "poisson" else 2) + cg["shift"]
-        reason = (f"Диагональ постоянна, M = {diagonal:g}·I. Якоби масштабирует весь спектр одним числом. "
-                  f"Обусловленность остаётся {cg.kappa:.4g}, а шаги в точной арифметике совпадают.")
-    elif isclose(cg.kappa, cg.jacobi_kappa):
-        reason = f"После диагонального масштабирования κ₂ остаётся примерно {cg.kappa:.4g}."
-    else:
-        change = "снижается" if cg.jacobi_kappa < cg.kappa else "растёт"
-        reason = (f"Якоби делит компоненты невязки на диагональные элементы. "
-                  f"Обусловленность симметрично масштабированной матрицы {change} "
-                  f"с {cg.kappa:.4g} до {cg.jacobi_kappa:.4g}.")
-
-    if cg.status != "converged" or pcg.status != "converged":
-        takeaway = "Скорость достижения одного порога можно сравнить, когда оба метода его достигли."
-    else:
-        if pcg.iterations == cg.iterations:
-            steps = "По числу шагов выигрыш отсутствует."
-        else:
-            fewer, more = sorted((cg, pcg), key=lambda row: row.iterations)
-            steps = f"{fewer.method} сделал на {more.iterations - fewer.iterations} шагов меньше."
-        if max(cg.seconds_min, pcg.seconds_min) <= min(cg.seconds_max, pcg.seconds_max):
-            time = "Диапазоны замеров перекрываются."
-        else:
-            faster, slower = sorted((cg, pcg), key=lambda row: row.seconds)
-            time = f"В этой серии медиана времени {faster.method} меньше в {slower.seconds / faster.seconds:.2f} раза."
-        takeaway = f"{steps} {time}"
-    return Explanation(
-        "Истинную невязку CG и PCG при одинаковых A, b, x₀ и ε.",
-        f"CG: {cg.iterations} шагов, {cg.seconds * 1000:.2f} мс ({STATUS[cg.status].lower()}). "
-        f"PCG: {pcg.iterations} шагов, {pcg.seconds * 1000:.2f} мс ({STATUS[pcg.status].lower()}).",
-        reason,
-        takeaway,
-    )
-
-
-def _endpoints(rows, metric, format_value):
-    return " · ".join(f"{method}: {format_value(group.iloc[0][metric])} → {format_value(group.iloc[-1][metric])}"
-                      for method, group in rows.groupby("method", sort=False))
-
-
 def _sweep_takeaway(rows, takeaway):
     incomplete = int((rows.status != "converged").sum())
     if incomplete:
@@ -118,22 +106,23 @@ def _sweep_takeaway(rows, takeaway):
 
 
 def _endpoint_trend(rows, metric):
-    changes = []
-    for method, group in rows.groupby("method", sort=False):
-        first, last = group[metric].iloc[[0, -1]]
-        direction = "снизилось" if last < first else "выросло" if last > first else "совпало"
-        changes.append(f"{method} — {direction}")
-    return ", ".join(changes)
+    first, last = rows[metric].iloc[0], rows[metric].iloc[-1]
+    if last < first:
+        return "снизилось"
+    return "выросло" if last > first else "совпало"
+
+
+def _endpoints(rows, metric, format_value):
+    return f"{format_value(rows[metric].iloc[0])} → {format_value(rows[metric].iloc[-1])}"
 
 
 def _tolerance(rows):
     ordered = rows.sort_values("epsilon", ascending=False, kind="stable")
-    iterations = _endpoints(ordered, "iterations", str)
-    error = _endpoints(ordered, "relative_error", lambda value: f"{value:.2e}")
     return Explanation(
         "Слева число шагов, справа итоговую ошибку при изменении ε и одной матрице.",
         f"При ужесточении ε от {ordered.epsilon.max():.2g} до {ordered.epsilon.min():.2g} "
-        f"число шагов изменилось так: {iterations}. Ошибка: {error}.",
+        f"число шагов изменилось так: {_endpoints(ordered, 'iterations', str)}. "
+        f"Ошибка: {_endpoints(ordered, 'relative_error', lambda value: f'{value:.2e}')}.",
         "Строгий допуск требует уменьшать невязку дольше. Ошибка может снижаться с иной скоростью из-за спектра A и округления.",
         _sweep_takeaway(rows, f"Итоговое значение ошибки при двух крайних допусках: "
                         f"{_endpoint_trend(ordered, 'relative_error')}."),
@@ -168,15 +157,47 @@ def _size(rows, *, timing=False):
     )
 
 
+def _tridiagonal(rows):
+    ax = rows.loc[(rows.rhs == AX_RHS) & (rows.method == "CG")].sort_values("n", kind="stable")
+    ones = rows.loc[(rows.rhs != AX_RHS) & (rows.method == "CG")].sort_values("n", kind="stable")
+    first, last = ax.iloc[0], ax.iloc[-1]
+    if (ax.n.to_numpy() == ax.iterations.to_numpy()).all() and (ones.n.to_numpy() == 2 * ones.iterations.to_numpy()).all():
+        steps = (f"Правая часть b = Ax* требует ровно n шагов, а b = (1, …, 1) — ровно n/2: "
+                 f"от {first.iterations} и {ones.iloc[0].iterations} при n = {first.n} "
+                 f"до {last.iterations} и {ones.iloc[-1].iterations} при n = {last.n}.")
+    else:
+        steps = (f"При росте n от {first.n} до {last.n} число шагов увеличилось с {first.iterations} до {last.iterations} "
+                 f"для b = Ax* и с {ones.iloc[0].iterations} до {ones.iloc[-1].iterations} для b = (1, …, 1).")
+    cg = rows.loc[rows.method == "CG"].set_index(["n", "rhs"]).iterations
+    bicg = rows.loc[rows.method == "BiCG"].set_index(["n", "rhs"]).iterations
+    agreement = "совпадают с CG во всех точках" if (cg == bicg).all() else \
+        f"отличаются от CG максимум на {int((cg - bicg).abs().max())} шагов"
+    return Explanation(
+        "Зависимость числа итераций CG и BiCG от размерности n для трёхдиагональной матрицы A = tridiag(1, −2, 1) и двух правых частей.",
+        f"Число шагов растёт линейно по n. {steps} Сплошные линии (CG) и пунктирные (BiCG) "
+        f"совпадают: шаги BiCG {agreement}.",
+        "Матрица отрицательно определённая, поэтому CG применяется к эквивалентной системе с B = −A = tridiag(−1, 2, 1). "
+        "BiCG не требует положительной определённости: он работает с парой невязок r и тень-невязкой r̃ и использует "
+        "два умножения за шаг — на A и Aᵀ. Для симметричной матрицы при тень-невязке r̃₀ = r₀ формулы BiCG дают те же "
+        "α и β, что и CG, поэтому в точной арифметике шаги методов совпадают. "
+        "В точной арифметике оба завершаются не более чем за n шагов — по числу различных собственных значений. "
+        "Случайная правая часть содержит компоненты по всем n собственным векторам, поэтому нужны все n шагов. "
+        "Вектор из единиц раскладывается по синус-собственным векторам с ненулевыми коэффициентами только при нечётных "
+        "индексах, поэтому задача эффективно живёт в пространстве половинной размерности.",
+        "Число итераций определяется не только спектром, но и проекциями правой части на собственные векторы: "
+        "гладкая правая часть b = (1, …, 1) сходится вдвое быстрее случайной при той же матрице, ε и x₀. "
+        "На симметричных системах BiCG повторяет CG, но каждый его шаг дороже — требуются произведения на A и Aᵀ.",
+    )
+
+
 def _conditioning(rows):
     ordered = rows.sort_values("kappa", kind="stable")
-    iterations = _endpoints(ordered, "iterations", str)
     left, right = ordered.iloc[0], ordered.iloc[-1]
     return Explanation(
-        "Историю невязки при разных κ₂ и фиксированном n. Цвет задаёт κ₂, стиль линии — метод.",
-        f"При изменении κ₂(A) от {left.kappa:.4g} до {right.kappa:.4g} шаги изменились так: {iterations}.",
-        "Чем шире размах собственных значений, тем сложнее одновременно погасить компоненты ошибки. "
-        "Для PCG существенен спектр после масштабирования Якоби.",
+        "Историю невязки при разных κ₂ и фиксированном n. Цвет задаёт κ₂.",
+        f"При изменении κ₂(A) от {left.kappa:.4g} до {right.kappa:.4g} шаги изменились так: "
+        f"{_endpoints(ordered, 'iterations', str)}.",
+        "Чем шире размах собственных значений, тем сложнее одновременно погасить компоненты ошибки.",
         _sweep_takeaway(rows, f"Число шагов при двух крайних κ₂: {_endpoint_trend(ordered, 'iterations')}. "
                         "Для оценки требуемых шагов важен весь спектр."),
     )
@@ -188,15 +209,10 @@ def explanations(study):
     if study.section == "solution":
         history = study.tables["history"]
         return {"sparsity": _structure(row), "residual": _residual(row, history), "error": _error(row, history)}
-    if study.section in COMPARISONS:
-        notes = {}
-        for prefix, case in comparison_cases(study):
-            data = case.tables["summary"]
-            notes[f"{prefix}comparison"] = _comparison(data)
-            notes[f"{prefix}sparsity"] = _structure(data.iloc[0])
-        return notes
     if study.section == "tolerance":
         return {"tolerance": _tolerance(rows)}
     if study.section == "conditioning":
         return {"conditioning": _conditioning(rows)}
+    if study.section == "tridiagonal":
+        return {"tridiagonal_size": _tridiagonal(rows)}
     return {"size_iterations": _size(rows), "size_time": _size(rows, timing=True)}

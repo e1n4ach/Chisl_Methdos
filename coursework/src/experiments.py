@@ -1,5 +1,4 @@
 from dataclasses import asdict, dataclass, field, replace
-from math import isqrt
 from numbers import Integral
 from platform import machine, python_version, system
 from statistics import median
@@ -9,26 +8,31 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 import scipy
-from scipy.sparse.linalg import cg as scipy_cg
 from scipy.sparse import csr_matrix
 from threadpoolctl import threadpool_limits
 
 from .metrics import l2, quality, relative
 from .problems import MatrixConfig, build_problem
-from .solver import solve
+from .solver import bicg_solve, solve
+
+METHODS = ("CG", "BiCG")
 
 
 STARTS = {"zero": "Нулевой вектор", "ones": "Единичные компоненты", "random": "Случайный вектор"}
-SECTIONS = ("solution", "comparison", "comparison_pair", "tolerance", "size", "conditioning")
-METHODS = ("CG", "PCG")
-COMPARISONS = ("comparison", "comparison_pair")
+SECTIONS = ("solution", "tolerance", "size", "conditioning", "tridiagonal")
 BENCHMARK_LOCK = Lock()
+
+# Отдельное исследование трёхдиагональной матрицы A = tridiag(1, -2, 1).
+TRIDIAGONAL_SIZES = (20, 40, 80, 160, 320, 640, 1280)
+TRIDIAGONAL_EPSILON = 1e-8
+TRIDIAGONAL_MAX_ITER = 20000
+AX_RHS = "b = Ax*"
+ONES_RHS = "b = (1, …, 1)"
 
 
 @dataclass(frozen=True)
 class Experiment:
     matrix: MatrixConfig = field(default_factory=MatrixConfig)
-    method: str = "CG"
     start: str = "zero"
     epsilon: float = 1e-8
     max_iter: int = 5000
@@ -46,42 +50,12 @@ class Study:
     matrices: dict[str, csr_matrix] = field(default_factory=dict)
 
 
-def comparison_dimension(n):
-    if not isinstance(n, Integral) or n < 2:
-        raise ValueError("Для сравнения требуется целая размерность n ≥ 2")
-    side = max(2, isqrt(n))
-    return min((side**2, (side + 1)**2), key=lambda size: abs(n - size))
-
-
-def comparison_cases(study):
-    if study.section == "comparison":
-        yield "", study
-        return
-    for family, matrix in study.matrices.items():
-        tables = {name: table.loc[table.family == family] for name, table in study.tables.items()}
-        yield f"{family}_", replace(study, section="comparison", tables=tables, matrices={family: matrix})
-
-
 def _initial(problem, start):
     if start == "zero":
         return np.zeros_like(problem.b)
     if start == "ones":
         return np.ones_like(problem.b)
     return np.random.default_rng([problem.config.seed, 1]).standard_normal(problem.config.n)
-
-
-def _scipy_solve(problem, config, initial):
-    iterations = 0
-
-    def count(_):
-        nonlocal iterations
-        iterations += 1
-
-    x, info = scipy_cg(
-        problem.matrix, problem.b, x0=initial, rtol=config.epsilon, atol=0,
-        maxiter=config.max_iter, callback=count,
-    )
-    return x, iterations, info
 
 
 def _description(problem, config):
@@ -91,7 +65,6 @@ def _description(problem, config):
         "kappa": problem.kappa,
         "lambda_min": problem.lambda_min,
         "lambda_max": problem.lambda_max,
-        "jacobi_kappa": problem.jacobi_kappa,
         "symmetry_defect": problem.symmetry_defect,
         "nnz": matrix.nnz,
         "density": matrix.nnz / problem.config.n**2,
@@ -101,14 +74,13 @@ def _description(problem, config):
     }
 
 
-def _measure(problem, config, initial, method, trace):
-    reference = method == "SciPy CG"
-
+def _measure(problem, config, initial, trace, method="CG"):
     def run(observe=None):
-        if reference:
-            return _scipy_solve(problem, config, initial)
-        return solve(problem.matrix, problem.b, method=method, x0=initial,
-                     epsilon=config.epsilon, max_iter=config.max_iter, observe=observe)
+        if method == "BiCG":
+            return bicg_solve(problem.matrix, problem.b, x0=initial, epsilon=config.epsilon,
+                              max_iter=config.max_iter, observe=observe)
+        return solve(problem.matrix, problem.b, x0=initial, epsilon=config.epsilon,
+                     max_iter=config.max_iter, observe=observe)
 
     run()
     elapsed = []
@@ -117,30 +89,20 @@ def _measure(problem, config, initial, method, trace):
         result = run()
         elapsed.append(perf_counter() - before)
     trajectory = []
-    if reference:
-        x, iterations, info = result
-        metrics = quality(problem.matrix, problem.b, x, problem.exact)
-        status = "converged" if metrics["relative_residual"] <= config.epsilon else "max_iter"
-        detail = f"SciPy info = {info}"
-        if info < 0 or not np.isfinite(metrics["relative_residual"]):
-            status = "breakdown"
-        elif info == 0 and status != "converged":
-            status = "criterion_mismatch"
-    else:
-        x, iterations, status, detail = result.x, result.iterations, result.status, result.detail
-        metrics = quality(problem.matrix, problem.b, x, problem.exact)
-        if trace:
-            exact_norm = l2(problem.exact)
+    x, iterations, status, detail = result.x, result.iterations, result.status, result.detail
+    metrics = quality(problem.matrix, problem.b, x, problem.exact)
+    if trace:
+        exact_norm = l2(problem.exact)
 
-            def observe(iteration, point, rho):
-                trajectory.append({
-                    "iteration": iteration, "relative_residual": rho,
-                    "relative_error": relative(l2(point - problem.exact), exact_norm),
-                })
+        def observe(iteration, point, rho):
+            trajectory.append({
+                "iteration": iteration, "relative_residual": rho,
+                "relative_error": relative(l2(point - problem.exact), exact_norm),
+            })
 
-            run(observe)
+        run(observe)
     summary = {
-        "method": method, "status": status, "detail": detail, "iterations": iterations,
+        "status": status, "detail": detail, "iterations": iterations,
         "seconds": median(elapsed), "seconds_min": min(elapsed), "seconds_max": max(elapsed),
         **metrics,
     }
@@ -148,8 +110,8 @@ def _measure(problem, config, initial, method, trace):
 
 
 def _validate(section, config):
-    if section not in SECTIONS or config.start not in STARTS or config.method not in METHODS:
-        raise ValueError("Неизвестный режим, метод или начальное приближение")
+    if section not in SECTIONS or config.start not in STARTS:
+        raise ValueError("Неизвестный режим или начальное приближение")
     if (not isinstance(config.repeats, Integral) or config.repeats < 1
             or not isinstance(config.max_iter, Integral) or config.max_iter < 1
             or not np.isfinite(config.epsilon) or config.epsilon <= 0):
@@ -162,24 +124,22 @@ def _validate(section, config):
 def _cases(section, config):
     if section == "size":
         for n in sorted(set(config.sizes)):
-            yield replace(config, matrix=replace(config.matrix, n=n)), METHODS
+            yield replace(config, matrix=replace(config.matrix, n=n))
     elif section == "tolerance":
         for epsilon in sorted(set(config.tolerances), reverse=True):
-            yield replace(config, epsilon=epsilon), METHODS
+            yield replace(config, epsilon=epsilon)
     elif section == "conditioning":
         for kappa in sorted(set(config.kappas)):
             matrix = replace(config.matrix, family="controlled", kappa=kappa, shift=0.0)
-            yield replace(config, matrix=matrix), METHODS
-    elif section == "comparison":
-        yield config, (*METHODS, "SciPy CG")
-    elif section == "comparison_pair":
-        n = comparison_dimension(config.matrix.n)
-        for family in ("controlled", "poisson"):
-            shift = config.matrix.shift if family == "poisson" else 0.0
-            matrix = replace(config.matrix, n=n, family=family, shift=shift)
-            yield replace(config, matrix=matrix), (*METHODS, "SciPy CG")
+            yield replace(config, matrix=matrix)
     else:
-        yield config, (config.method,)
+        yield config
+
+
+def _ones_exact(n):
+    """Точное решение SPD-системы B x = (1, …, 1) для B = tridiag(-1, 2, 1)."""
+    index = np.arange(1, n + 1, dtype=float)
+    return index * (n + 1 - index) / 2
 
 
 def run_study(section, config):
@@ -187,23 +147,34 @@ def run_study(section, config):
     summaries, history, timings = [], [], []
     tables = {}
     matrices = {}
-    trace = section in ("solution", "conditioning", *COMPARISONS)
+    trace = section in ("solution", "conditioning")
     # BLAS thread limits apply to the whole process, including other Streamlit sessions.
     with BENCHMARK_LOCK, threadpool_limits(limits=1, user_api="blas"):
-        for case, methods in _cases(section, config):
-            problem = build_problem(case.matrix)
-            initial = _initial(problem, case.start)
-            metadata = _description(problem, case)
-            solutions = {}
-            case_rows = []
-            if section in ("solution", *COMPARISONS):
-                matrices[case.matrix.family] = problem.matrix
-            for method in methods:
-                x, summary, trajectory, elapsed = _measure(problem, case, initial, method, trace)
-                case_rows.append({**metadata, **summary})
-                if section in COMPARISONS:
-                    solutions[method] = x
-                labels = {**metadata, "method": method}
+        if section == "tridiagonal":
+            for n in TRIDIAGONAL_SIZES:
+                case = replace(config, matrix=replace(config.matrix, family="tridiagonal", n=n, shift=0.0, seed=42),
+                               start="zero", epsilon=TRIDIAGONAL_EPSILON, max_iter=TRIDIAGONAL_MAX_ITER)
+                problem = build_problem(case.matrix)
+                variants = (
+                    (AX_RHS, problem),
+                    (ONES_RHS, replace(problem, b=np.ones_like(problem.b), exact=_ones_exact(n))),
+                )
+                for rhs, variant in variants:
+                    initial = _initial(variant, case.start)
+                    metadata = _description(variant, case)
+                    for method in METHODS:
+                        x, summary, trajectory, elapsed = _measure(variant, case, initial, trace, method)
+                        summaries.append({**metadata, **summary, "rhs": rhs, "method": method})
+        else:
+            for case in _cases(section, config):
+                problem = build_problem(case.matrix)
+                initial = _initial(problem, case.start)
+                metadata = _description(problem, case)
+                if section == "solution":
+                    matrices[problem.config.family] = problem.matrix
+                x, summary, trajectory, elapsed = _measure(problem, case, initial, trace)
+                summaries.append({**metadata, **summary})
+                labels = dict(metadata)
                 history.extend({**labels, **step} for step in trajectory)
                 timings.extend({**labels, "repeat": i, "seconds": seconds}
                                for i, seconds in enumerate(elapsed, 1))
@@ -214,14 +185,6 @@ def run_study(section, config):
                         "residual": problem.b - problem.matrix @ x,
                         "absolute_error": np.abs(x - problem.exact),
                     })
-            if section in COMPARISONS:
-                reference = solutions["SciPy CG"]
-                norm_reference = l2(reference)
-                for row in case_rows:
-                    row["relative_gap_to_scipy"] = relative(
-                        l2(solutions[row["method"]] - reference), norm_reference
-                    )
-            summaries.extend(case_rows)
     tables["summary"] = pd.DataFrame(summaries)
     tables["timings"] = pd.DataFrame(timings)
     if history:

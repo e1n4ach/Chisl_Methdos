@@ -8,10 +8,8 @@ ROOT = str(Path(__file__).resolve().parents[1])
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from coursework.src.experiments import (
-    COMPARISONS, STARTS, Experiment, comparison_cases, comparison_dimension, run_study,
-)
-from coursework.src.explanations import STATUS, explanations
+from coursework.src.experiments import STARTS, Experiment, run_study
+from coursework.src.explanations import STATUS, algorithm, explanations
 from coursework.src.export import csv_bytes, save_ui_study, study_files, zip_study
 from coursework.src.problems import FAMILIES, MatrixConfig
 
@@ -19,17 +17,12 @@ from coursework.src.problems import FAMILIES, MatrixConfig
 RESULTS_DIR = Path(__file__).resolve().parent / "results" / "ui"
 
 SUMMARY_LABELS = {
-    "n": "n", "kappa": "κ₂(A)", "jacobi_kappa": "κ₂ после Якоби", "epsilon": "ε",
-    "method": "Метод", "iterations": "Итерации", "seconds": "Медиана, мс",
+    "n": "n", "kappa": "κ₂(A)", "epsilon": "ε",
+    "start": "Начальное приближение", "iterations": "Итерации", "seconds": "Медиана, мс",
     "seconds_min": "Мин., мс", "seconds_max": "Макс., мс",
     "relative_residual": "Отн. невязка", "relative_error": "Отн. ошибка", "status": "Статус",
-    "detail": "Диагностика",
+    "rhs": "Правая часть", "method": "Метод", "detail": "Диагностика",
 }
-COMPARISON_LABELS = {
-    name: SUMMARY_LABELS[name]
-    for name in ("method", "iterations", "relative_residual", "relative_error", "seconds", "status",
-                 "seconds_min", "seconds_max", "detail")
-} | {"relative_gap_to_scipy": "Отн. разность с SciPy"}
 
 
 def sidebar_config():
@@ -48,7 +41,6 @@ def sidebar_config():
             kappa = st.number_input("Число обусловленности κ₂", 1.0, 1e10, 1e4, format="%.4g")
         else:
             shift = st.number_input("Диагональный сдвиг σ", 0.0, 100.0, 0.0, step=0.01, format="%.3g")
-        method = st.radio("Метод решения", ("CG", "PCG"), horizontal=True)
         start = st.selectbox("Начальное приближение x₀", list(STARTS), format_func=STARTS.get)
         epsilon = st.number_input("Порог относительной невязки ε", 1e-16, 1.0, 1e-8, format="%.3e")
         max_iter = st.number_input("Максимум итераций", 1, 20000, 5000)
@@ -56,7 +48,7 @@ def sidebar_config():
             seed = st.number_input("Seed", 0, 2**32 - 1, 42)
             repeats = st.number_input("Количество замеров времени", 1, 9, 3)
         submit = st.button("Рассчитать", type="primary", width="stretch", key="run_solution")
-    return Experiment(MatrixConfig(family, n, kappa, shift, seed), method, start, epsilon,
+    return Experiment(MatrixConfig(family, n, kappa, shift, seed), start, epsilon,
                       max_iter, repeats), submit
 
 
@@ -90,13 +82,14 @@ def run_series(section, config, label, values, parser, valid):
             execute(section, replace(config, **{field: series}))
 
 
-def show_table(data, *, comparison=False):
-    labels = COMPARISON_LABELS if comparison else SUMMARY_LABELS
+def show_table(data):
+    labels = {name: text for name, text in SUMMARY_LABELS.items() if name in data.columns}
     table = data[list(labels)].copy()
     table["status"] = table.status.map(STATUS)
+    table["start"] = table.start.map(STARTS)
     time_columns = ["seconds", "seconds_min", "seconds_max"]
     table[time_columns] *= 1000
-    scientific = ("epsilon", "relative_residual", "relative_error", "relative_gap_to_scipy")
+    scientific = ("epsilon", "relative_residual", "relative_error")
     column_config = {labels[name]: st.column_config.NumberColumn(format="%.3e")
                      for name in scientific if name in labels}
     st.dataframe(table.rename(columns=labels), hide_index=True, column_config=column_config)
@@ -137,20 +130,7 @@ def show_results(section):
     st.caption(f"Выполненный расчёт · x₀ – {STARTS[row.start].lower()} · seed = {row.seed}"
                f" · лимит = {row.max_iter} · замеров = {row.repeats}")
 
-    if section in COMPARISONS:
-        for prefix, case in comparison_cases(study):
-            summary = case.tables["summary"]
-            matrix = summary.iloc[0]
-            st.subheader(FAMILIES[matrix.family])
-            st.caption(f"n = {matrix.n} · nnz = {matrix.nnz} · ε = {matrix.epsilon:.4g} · λₘᵢₙ = {matrix.lambda_min:.4g}"
-                       f" · κ₂(A) = {matrix.kappa:.4g} · κ₂ после Якоби = {matrix.jacobi_kappa:.4g}")
-            show_table(summary, comparison=True)
-            left, right = st.columns(2)
-            with left:
-                show_chart(section, f"{prefix}comparison", files, notes)
-            with right:
-                show_chart(section, f"{prefix}sparsity", files, notes)
-    elif section == "solution":
+    if section == "solution":
         show_solution(study)
         left, right = st.columns(2)
         with left:
@@ -159,24 +139,24 @@ def show_results(section):
             show_chart(section, "error", files, notes)
         with st.container(width=940):
             show_chart(section, "sparsity", files, notes)
+    elif section == "size":
+        show_table(data)
+        left, right = st.columns(2)
+        with left:
+            show_chart(section, "size_iterations", files, notes)
+        with right:
+            show_chart(section, "size_time", files, notes)
     else:
         show_table(data)
-        if section == "size":
-            left, right = st.columns(2)
-            with left:
-                show_chart(section, "size_iterations", files, notes)
-            with right:
-                show_chart(section, "size_time", files, notes)
-        else:
-            name, = notes
-            show_chart(section, name, files, notes)
+        name, = notes
+        show_chart(section, name, files, notes)
 
     show_downloads(section, files, archive, saved)
 
 
 def show_solution(study):
     row = study.tables["summary"].iloc[0]
-    st.subheader(f"{row.method} · {STATUS[row.status]}")
+    st.subheader(f"Метод сопряжённых градиентов · {STATUS[row.status]}")
     if row.detail:
         st.caption(row.detail)
     cols = st.columns(4)
@@ -186,11 +166,24 @@ def show_solution(study):
     cols[3].metric("Медиана времени", f"{row.seconds * 1000:.2f} мс")
     st.caption(f"ε = {row.epsilon:.3g} · ‖b − Ax‖₂ = {row.absolute_residual:.3e}"
                f" · ‖x − x*‖₂ = {row.absolute_error:.3e}")
+    with st.expander("Как метод идёт по шагам на этом прогоне"):
+        st.markdown(algorithm(row))
+        steps = study.tables["history"][["iteration", "relative_residual", "relative_error"]].head(6)
+        steps = steps.rename(columns={
+            "iteration": "Итерация k",
+            "relative_residual": "Отн. невязка ρₖ",
+            "relative_error": "Отн. ошибка ηₖ",
+        })
+        st.dataframe(steps, hide_index=True, column_config={
+            "Отн. невязка ρₖ": st.column_config.NumberColumn(format="%.3e"),
+            "Отн. ошибка ηₖ": st.column_config.NumberColumn(format="%.3e"),
+        })
+        st.caption("Полная история шагов доступна в `history.csv` внутри ZIP-архива.")
     with st.expander("Свойства матрицы и вектор решения"):
         st.markdown(
             f"**CSR** · {row.nnz} ненулевых · плотность {row.density:.3%} · {row.csr_bytes:,} байт\n\n"
             f"**Спектр** · λₘᵢₙ = {row.lambda_min:.4g} · λₘₐₓ = {row.lambda_max:.4g}"
-            f" · κ₂(A) = {row.kappa:.4g} · κ₂ после Якоби = {row.jacobi_kappa:.4g}\n\n"
+            f" · κ₂(A) = {row.kappa:.4g}\n\n"
             f"**Проверка симметрии** · max |Aᵢⱼ − Aⱼᵢ| = {row.symmetry_defect:.0e}"
         )
         values = study.tables["values"]
@@ -204,8 +197,9 @@ def main():
     st.title("Метод сопряжённых градиентов")
     st.markdown("Курсовая работа МАИ · Решение больших разреженных СЛАУ")
     config, submit = sidebar_config()
-    solution, comparison, tolerance, scaling = st.tabs(
-        ["Решение системы", "Сравнение алгоритмов", "Сходимость и точность", "Размерность и обусловленность"]
+    solution, tolerance, scaling, tridiagonal = st.tabs(
+        ["Решение системы", "Сходимость и точность", "Размерность и обусловленность",
+         "Трёхдиагональная (−2, 1, 1)"]
     )
     with solution:
         if submit:
@@ -213,19 +207,6 @@ def main():
         if "solution" not in st.session_state:
             st.info("Задайте параметры слева и нажмите «Рассчитать».")
         show_results("solution")
-    with comparison:
-        n = comparison_dimension(config.matrix.n)
-        st.caption(f"Для обеих матриц n = {n} · основная κ₂ = {config.matrix.kappa:.4g}"
-                   f" · сдвиг Пуассона σ = {config.matrix.shift:g}")
-        if n != config.matrix.n:
-            st.caption("Для квадратной сетки Пуассона взят ближайший квадрат к размерности из левой панели.")
-        if st.button("Сравнить на двух матрицах", type="primary", key="run_comparison_pair"):
-            execute("comparison_pair", config)
-        show_results("comparison_pair")
-        with st.expander("Отдельное сравнение для матрицы из левой панели"):
-            if st.button("Сравнить методы", key="run_comparison"):
-                execute("comparison", config)
-            show_results("comparison")
     with tolerance:
         run_series("tolerance", config, "Пороги ε от 10⁻¹⁶ до 1",
                    config.tolerances, float, lambda value: 1e-16 <= value <= 1)
@@ -242,6 +223,15 @@ def main():
         run_series("conditioning", config, "Значения κ₂ от 1 до 10¹⁰",
                    config.kappas, float, lambda value: 1 <= value <= 1e10)
         show_results("conditioning")
+    with tridiagonal:
+        st.subheader("Число итераций CG и BiCG от размерности")
+        st.write("Матрица A = tridiag(1, −2, 1) отрицательно определённая, поэтому для CG решается "
+                 "эквивалентная система с B = −A. BiCG не требует положительной определённости и работает "
+                 "с B напрямую. Размеры n = 20, 40, 80, 160, 320, 640, 1280, ε = 1e-8, x₀ = 0, seed = 42. "
+                 "Сравниваются правая часть b = Ax* и b = (1, …, 1).")
+        if st.button("Выполнить исследование", type="primary", key="run_tridiagonal"):
+            execute("tridiagonal", config)
+        show_results("tridiagonal")
 
 
 if __name__ == "__main__":

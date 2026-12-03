@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Виртуальные окружения
+.venv/
+venv/
+.venv313/
+
+# Результаты расчётов
+coursework/results/ui/
+coursework/results/*/ui/
+
+# LaTeX
+*.aux
+*.log
+*.out
+*.toc
+missfont.log
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/

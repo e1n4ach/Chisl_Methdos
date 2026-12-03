@@ -8,7 +8,7 @@ from .src.problems import FAMILIES, MatrixConfig
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Вычислительные эксперименты с CG и PCG")
+    parser = argparse.ArgumentParser(description="Вычислительные эксперименты с методом сопряжённых градиентов")
     parser.add_argument("--from-config", type=Path, help="Повторить запуск из experiment.json")
     parser.add_argument("--output", type=Path, default=Path(__file__).parent / "results")
     parser.add_argument("--study", nargs="+", choices=(*SECTIONS, "all"), default=["all"])
@@ -17,7 +17,6 @@ def main(argv=None):
     parser.add_argument("--kappa", type=float, default=1e4)
     parser.add_argument("--shift", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--method", choices=("CG", "PCG"), default="CG")
     parser.add_argument("--start", choices=STARTS, default="zero")
     parser.add_argument("--epsilon", type=float, default=1e-8)
     parser.add_argument("--max-iter", type=int, default=5000)
@@ -31,7 +30,7 @@ def main(argv=None):
             config, sections = restore(json.loads(args.from_config.read_text(encoding="utf-8")))
         else:
             matrix = MatrixConfig(args.family, args.n, args.kappa, args.shift, args.seed)
-            config = Experiment(matrix=matrix, method=args.method, start=args.start,
+            config = Experiment(matrix=matrix, start=args.start,
                                 epsilon=args.epsilon, max_iter=args.max_iter, repeats=args.repeats,
                                 sizes=tuple(args.sizes), tolerances=tuple(args.tolerances),
                                 kappas=tuple(args.kappas))
